@@ -84,21 +84,12 @@ jobs:
       uses: ./.github/actions/legacy_unit_tests_run
       with:
         target: ${{ matrix.target }}
-        bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
-        aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
-        aws_region: ${{ secrets.CI_AWS_REGION }}
-    - name: Compilation cache statistics
-      if: always()
-      run: sccache --show-stats 2>/dev/null | grep -viE "cache location|bucket" ||
-        true
-      with:
-        target: ${{ matrix.target }}
   macos-unit-tests:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
     - name: Checkout Repo
-      uses: actions/checkout@v3
+      uses: actions/checkout@v5
       with:
         ref: 7f067cf0c5095758606978c884c875adcb5aaef2
         fetch-depth: 2
@@ -169,7 +160,7 @@ jobs:
         - agent
         - manager
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v5
       with:
         submodules: recursive
         ref: 7f067cf0c5095758606978c884c875adcb5aaef2
@@ -196,7 +187,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v5
       with:
         submodules: recursive
         ref: 7f067cf0c5095758606978c884c875adcb5aaef2
@@ -225,7 +216,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v5
       with:
         submodules: recursive
         ref: 7f067cf0c5095758606978c884c875adcb5aaef2
