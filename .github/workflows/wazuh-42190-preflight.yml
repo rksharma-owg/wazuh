@@ -1,0 +1,352 @@
+name: Wazuh 42190 preflight
+'on':
+  push:
+    branches:
+    - ci/wazuh-42190-preflight
+permissions:
+  contents: read
+jobs:
+  legacy-unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+        - agent
+        - winagent
+        - manager
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    steps:
+    - name: Checkout Repo
+      uses: actions/checkout@v5
+      with:
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install dependencies
+      uses: ./.github/actions/install_build_deps
+      with:
+        target: ${{ matrix.target }}
+    - name: Install a compatible CMake
+      uses: ./.github/actions/reinstall_cmake
+    - name: Install gcc 14.3
+      run: |
+        echo "Download GCC 14.3 package"
+        cd /tmp
+        for i in {1..3}; do
+          if wget --timeout=30 --tries=3 https://packages.wazuh.com/utils/gcc/gcc_14.3-1_amd64.deb; then
+            break
+          fi
+          echo "Download attempt $i failed, retrying..."
+          sleep 2
+        done
+
+        echo "Verify download succeeded"
+        if [ ! -f gcc_14.3-1_amd64.deb ]; then
+          echo "Failed to download GCC package after 3 attempts"
+          exit 1
+        fi
+
+        sudo dpkg -i gcc_14.3-1_amd64.deb || {
+          echo "Package installation failed, trying to fix dependencies"
+          sudo apt-get update && sudo apt-get install -f -y
+          sudo dpkg -i gcc_14.3-1_amd64.deb
+        }
+
+        # Create symlinks with backup of original
+        sudo mv /usr/bin/gcc /usr/bin/gcc.bak 2>/dev/null || true
+        sudo mv /usr/bin/g++ /usr/bin/g++.bak 2>/dev/null || true
+        sudo mv /usr/bin/c++ /usr/bin/c++.bak 2>/dev/null || true
+        sudo mv /usr/bin/gcov /usr/bin/gcov.bak 2>/dev/null || true
+        sudo ln -sf /opt/gcc-14/bin/gcc /usr/bin/gcc
+        sudo ln -sf /opt/gcc-14/bin/g++ /usr/bin/g++
+        sudo ln -sf /opt/gcc-14/bin/g++ /usr/bin/c++
+        sudo ln -sf /opt/gcc-14/bin/gcov /usr/bin/gcov
+
+        # Verify compiler works
+        gcc --version
+        g++ --version
+        gcov --version
+    - name: Build wazuh
+      uses: ./.github/actions/build_test_flags
+      with:
+        target: ${{ matrix.target }}
+    - name: Build wazuh legacy unit tests
+      uses: ./.github/actions/legacy_unit_tests_build
+      with:
+        target: ${{ matrix.target }}
+    - name: Run wazuh legacy unit tests
+      uses: ./.github/actions/legacy_unit_tests_run
+      with:
+        target: ${{ matrix.target }}
+        bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+        aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+        aws_region: ${{ secrets.CI_AWS_REGION }}
+    - name: Compilation cache statistics
+      if: always()
+      run: sccache --show-stats 2>/dev/null | grep -viE "cache location|bucket" ||
+        true
+      with:
+        target: ${{ matrix.target }}
+  macos-unit-tests:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+    - name: Checkout Repo
+      uses: actions/checkout@v3
+      with:
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install cmocka 1.1.7 and lcov
+      run: |
+        brew install lcov
+
+        CMOCKA_TARBALL="cmocka-1.1.7.tar.xz"
+        CMOCKA_URL="https://cmocka.org/files/1.1/cmocka-1.1.7.tar.xz"
+        CMOCKA_MIRROR_URL="https://gitlab.com/cmocka/cmocka/-/archive/cmocka-1.1.7/cmocka-cmocka-1.1.7.tar.gz"
+
+        if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$CMOCKA_TARBALL" "$CMOCKA_URL" \
+           || ! tar -tf "$CMOCKA_TARBALL" >/dev/null 2>&1; then
+          echo "Primary CMocka download failed or returned an invalid archive. Falling back to the GitLab mirror (same upstream tag, cmocka 1.1.7)..."
+          CMOCKA_TARBALL="cmocka-1.1.7.tar.gz"
+          if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$CMOCKA_TARBALL" "$CMOCKA_MIRROR_URL"; then
+            echo "Error during download. Exiting..."
+            exit 1
+          fi
+        fi
+
+        tar -xf "$CMOCKA_TARBALL"
+        # The GitLab mirror's archive extracts to cmocka-cmocka-1.1.7/ rather than cmocka-1.1.7/;
+        # normalize it so the rest of this step doesn't care which source was actually used.
+        extracted_dir="$(tar -tf "$CMOCKA_TARBALL" | head -1 | cut -d/ -f1)"
+        if [ "$extracted_dir" != "cmocka-1.1.7" ]; then
+          mv "$extracted_dir" cmocka-1.1.7
+        fi
+
+        cd cmocka-1.1.7
+        mkdir build && cd build
+        cmake .. -DCMAKE_INSTALL_PREFIX=/usr/local
+        make -j$(sysctl -n hw.ncpu)
+        sudo make install
+    - name: Build wazuh agent for macOS 15 with tests flags
+      env:
+        CMAKE_POLICY_VERSION_MINIMUM: 3.5
+      run: |
+        make deps -C src TARGET=agent -j3
+        C_INCLUDE_PATH=$C_INCLUDE_PATH:/opt/homebrew/include LIBRARY_PATH=/usr/local/lib:/opt/homebrew/lib make -C src TARGET=agent -j3 TEST=1
+    - name: Run wazuh unit tests for macOS 15
+      run: |
+        export DYLD_LIBRARY_PATH=/usr/local/lib:$DYLD_LIBRARY_PATH
+        cd src/build
+        # Every test the agent's TEST=1 tree registers (src/CMakeLists.txt adds the agent module
+        # subtrees, each adding its tests/ only under UNIT_TEST). --no-tests=error: an empty
+        # registration (a broken UNIT_TEST configure) must fail instead of exiting 0.
+        ctest -V --no-tests=error
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - macos-15
+        - macos-15-intel
+  scan-build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+        - agent
+        - manager
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        submodules: recursive
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang-tools-14
+    - name: Install a compatible CMake
+      uses: ./.github/actions/reinstall_cmake
+    - name: Build
+      id: build_step
+      run: |
+        cd src
+        make deps TARGET=${{matrix.target}} -j$(nproc)
+        scan-build-14 --status-bugs --force-analyze-debug-code -o scan-build-report --exclude external/ make TARGET=${{ matrix.target }} DEBUG=1 -j$(nproc)
+  scan-build-ubuntu-mingw-windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        submodules: recursive
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang-tools-14 gcc-mingw-w64 g++-mingw-w64-i686 g++-mingw-w64-x86-64 -y
+    - name: Install a compatible CMake
+      uses: ./.github/actions/reinstall_cmake
+    - name: Build
+      id: build_step
+      run: |
+        cd src
+        make deps TARGET=winagent -j$(nproc)
+        make TARGET=winagent DEBUG=1 -j$(nproc)
+        make clean-internals
+        scan-build-14 --status-bugs --use-cc=/usr/bin/i686-w64-mingw32-gcc --use-c++=/usr/bin/i686-w64-mingw32-g++-posix --analyzer-target=i686-w64-mingw32 --force-analyze-debug-code -o scan-build-report --exclude external/ --exclude syscheckd/src/registry/ make TARGET=winagent DEBUG=1 -j$(nproc)
+  scan-build-macos-agent:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        submodules: recursive
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install dependencies
+      run: |
+        brew install llvm@14
+    - name: Build
+      id: build_step
+      run: |
+        cd src
+        make deps TARGET=agent -j3
+        /opt/homebrew/opt/llvm@14/bin/scan-build --status-bugs --force-analyze-debug-code -o scan-build-report --exclude external/ make TARGET=agent DEBUG=1 -j3
+  build-docs:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install mdbook
+      run: |
+        curl -sSL https://github.com/rust-lang/mdBook/releases/download/v0.4.40/mdbook-v0.4.40-x86_64-unknown-linux-gnu.tar.gz \
+          | tar -xz -C /usr/local/bin
+    - name: Install mdbook-mermaid
+      run: |
+        curl -sSL https://github.com/badboy/mdbook-mermaid/releases/download/v0.13.0/mdbook-mermaid-v0.13.0-x86_64-unknown-linux-gnu.tar.gz \
+          | tar -xz -C /usr/local/bin
+    - name: Install Python dependencies
+      run: python3 -m pip install --break-system-packages PyYAML==6.0.3
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
+    - name: Validate the OpenAPI documents
+      run: |
+        python3 -m pip install --break-system-packages openapi-spec-validator==0.7.1
+        openapi-spec-validator \
+          docs/ref/modules/engine/public-api.yaml \
+          docs/ref/modules/engine/private-api.yaml \
+          docs/ref/modules/engine/spec-events.yaml \
+          docs/ref/modules/remoted/agent-api.yaml \
+          api/api/spec/spec.yaml
+    - name: Build docs
+      env:
+        WAZUH_DOCS_NODE_DIR: ${{ runner.temp }}/wazuh-docs-tools
+      run: cd docs && sh build.sh
+    - name: 'Verify check-docs.py degrades gracefully without Node/npm (regression
+        for #39955)'
+      run: "GREP=$(command -v grep); CAT=$(command -v cat); PY=$(command -v python3)\n\
+        STRIPPED_PATH=\"\"\nIFS=':' read -ra DIRS <<< \"$PATH\"\n# Strip every PATH\
+        \ dir with node/npm, not just one: ubuntu-24.04 ships Node preinstalled\n\
+        # via the n version manager in addition to whatever actions/setup-node adds,\
+        \ so a single\n# directory is not enough (see the #39955 review history for\
+        \ the runner image evidence).\nfor d in \"${DIRS[@]}\"; do\n  [ -x \"$d/node\"\
+        \ ] || [ -x \"$d/npm\" ] && continue\n  STRIPPED_PATH=\"${STRIPPED_PATH:+$STRIPPED_PATH:}$d\"\
+        \ndone\nif PATH=\"$STRIPPED_PATH\" command -v node >/dev/null 2>&1; then\n\
+        \  echo \"::error::node still resolvable after stripping PATH \u2014 fix the\
+        \ filter (runner image changed?)\"\n  exit 1\nfi\ncd docs\nPATH=\"$STRIPPED_PATH\"\
+        \ \"$PY\" tools/check-docs.py --book book > /tmp/check-docs-no-node.log 2>&1\
+        \ || true\n\"$CAT\" /tmp/check-docs-no-node.log\n\"$GREP\" -qF 'check-docs:\
+        \ node not found on PATH, skipping Mermaid validation' /tmp/check-docs-no-node.log\n\
+        ! \"$GREP\" -q 'Traceback (most recent call last)' /tmp/check-docs-no-node.log\n"
+  spdx:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Test the SPDX classifier
+      run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+    - name: Check SPDX headers of the changed files
+      run: bash .github/scripts/check_spdx.sh
+    - name: Check the third-party notices table
+      run: python3 packages/externals/third-party-notices/generate.py readme --check
+        README.md
+    - name: Verify changelog and whitespace
+      run: |-
+        git diff --check HEAD^ HEAD
+        git diff --name-only HEAD^ HEAD -- CHANGELOG.md | grep -Fx CHANGELOG.md
+  linux-arm64-agent:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        ref: 7f067cf0c5095758606978c884c875adcb5aaef2
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify contribution and upstream parent
+      run: |-
+        test "$(git rev-parse HEAD)" = 7f067cf0c5095758606978c884c875adcb5aaef2
+        test "$(git rev-parse HEAD^)" = de42f991923d482dc3b9ceb3e694f5d42e342f0e
+        git log -2 --format="%H %s"
+    - name: Install dependencies
+      uses: ./.github/actions/install_build_deps
+      with:
+        target: agent
+    - uses: ./.github/actions/reinstall_cmake
+    - name: Build Linux arm64 agent
+      run: |-
+        sudo apt-get install -y gcc-14 g++-14
+        export CC=gcc-14 CXX=g++-14
+        make -C src TARGET=agent deps -j2
+        make -C src TARGET=agent -j2
